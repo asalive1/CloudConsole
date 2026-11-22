@@ -1779,7 +1779,7 @@ fn valid_rtp_audio_packet(packet: &[u8], frame_bytes: usize) -> bool {
     padding <= available
         && (packet[0] & 0x20 == 0 || padding != 0)
         && available > padding
-        && (available - padding) % frame_bytes == 0
+        && (available - padding).is_multiple_of(frame_bytes)
 }
 
 fn count_buffers(bin: &gst::Bin, element: &str, pad: &str, counter: &Arc<AtomicU64>) {
