@@ -88,7 +88,9 @@ input[type="range"] { width: 100%; }
 .top-row { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr); gap: 8px; }
 .program-card { display: flex; align-items: center; gap: 8px; padding: 4px 10px; }
 .program-card .label { margin: 0; flex: none; }
-.program-card .hmeter { flex: 1; }
+.program-meters { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.program-meter-row { display: flex; align-items: center; gap: 4px; font-size: 10px; }
+.program-meter-row .hmeter { flex: 1; height: 8px; }
 .hmeter, .bar-fill-wrap { height: 14px; background: #0b0d10; border-radius: 4px; overflow: hidden; border: 1px solid var(--line); }
 .hmeter-fill { height: 100%; background: linear-gradient(90deg, var(--green) 70%, var(--amber) 85%, var(--red)); transition: width 80ms linear; }
 

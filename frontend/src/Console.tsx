@@ -313,8 +313,18 @@ export default function Console({ apiKey, onSignOut }: { apiKey: string; onSignO
 
       <section className="card program-card" aria-label="Program level">
         <span className="label">Program</span>
-        <div className="hmeter">
-          <div className="hmeter-fill" style={{ width: `${dbToPercent(programMeter ? Math.max(...programMeter) : null)}%` }} />
+        <div className="program-meters">
+          {["L", "R"].map((channel, index) => {
+            const peak = programMeter?.[index];
+            return (
+              <div className="program-meter-row" key={channel}>
+                <span>{channel}</span>
+                <div className="hmeter" role="img" aria-label={`Program ${channel === "L" ? "left" : "right"} ${peak == null || !Number.isFinite(peak) ? "no signal" : `${peak.toFixed(0)} dBFS`}`}>
+                  <div className="hmeter-fill" style={{ width: `${dbToPercent(peak)}%` }} />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
       <div className="live-inputs">

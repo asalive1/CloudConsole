@@ -95,6 +95,7 @@ function fieldsFor(direction: "input" | "output", type: string): FieldSpec[] {
         { key: "channels", label: "Channels", kind: "select", options: CHANNELS },
         { key: "payload_type", label: "Payload type", kind: "number", placeholder: "96" },
         { key: "jitter_buffer_ms", label: "Jitter buffer (ms)", kind: "number", placeholder: "50" },
+        { key: "receive_buffer_bytes", label: "UDP receive buffer (bytes)", kind: "number", placeholder: "System default", help: "8192 to 16777216; the operating system may limit the actual size." },
       ];
     }
     return [
@@ -104,6 +105,7 @@ function fieldsFor(direction: "input" | "output", type: string): FieldSpec[] {
       { key: "encoding", label: "Encoding", kind: "select", options: ["l24", "l16"] },
       { key: "channels", label: "Channels", kind: "select", options: CHANNELS },
       { key: "payload_type", label: "Payload type", kind: "number", placeholder: "96" },
+      { key: "packet_time_us", label: "Packet time (microseconds)", kind: "number", placeholder: "Automatic", help: "125 to 4000, in steps of 125. Match the receiver; 250 or 1000 are common AoIP settings." },
     ];
   }
   if (type === "test") {

@@ -88,6 +88,8 @@ pub enum InputTransport {
         payload_type: u8,
         #[serde(default = "default_jitter_buffer_ms")]
         jitter_buffer_ms: u32,
+        #[serde(default)]
+        receive_buffer_bytes: Option<u32>,
         #[serde(default, alias = "multicast_interface")]
         interface: Option<String>,
     },
@@ -138,6 +140,8 @@ pub enum OutputTransport {
         channels: u8,
         #[serde(default = "default_payload_type")]
         payload_type: u8,
+        #[serde(default)]
+        packet_time_us: Option<u32>,
         #[serde(default)]
         interface: Option<String>,
     },
@@ -646,6 +650,36 @@ impl AudioEngine {
         if matches!(&input, InputTransport::Srt { .. }) {
             bin.set_property("async-handling", true);
         }
+        let jitter_buffer = bin.by_name(&format!("jitter-{}", id.simple()));
+        if let (
+            InputTransport::Rtp {
+                encoding, channels, ..
+            },
+            Some(jitter),
+        ) = (&input, &jitter_buffer)
+        {
+            let frame_bytes = usize::from(*channels)
+                * match encoding {
+                    RtpEncoding::L16 => 2,
+                    RtpEncoding::L24 => 3,
+                };
+            let reported = AtomicBool::new(false);
+            let pad = jitter.static_pad("src").ok_or_else(|| {
+                EngineError::Pipeline("RTP jitter buffer has no source pad".to_owned())
+            })?;
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let valid = info.buffer().and_then(|buffer| buffer.map_readable().ok())
+                    .map(|data| valid_rtp_audio_packet(data.as_slice(), frame_bytes))
+                    .unwrap_or(false);
+                if !valid {
+                    if !reported.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(source_id = %id, "dropping malformed RTP audio packet; check encoding and channel settings");
+                    }
+                    return gst::PadProbeReturn::Drop;
+                }
+                gst::PadProbeReturn::Ok
+            }).ok_or_else(|| EngineError::Pipeline("could not inspect RTP audio packets".to_owned()))?;
+        }
         self.pipeline.add(&bin)?;
         let source_pad = bin
             .static_pad("src")
@@ -664,7 +698,6 @@ impl AudioEngine {
             let _ = self.pipeline.remove(&bin);
             return Err(EngineError::Pipeline(error.to_string()));
         }
-        let jitter_buffer = bin.by_name(&format!("jitter-{}", id.simple()));
         self.sources.insert(
             id,
             ActiveSource {
@@ -1031,23 +1064,24 @@ impl AudioEngine {
             None
         });
         self.pipeline.add(&bin)?;
-        let tee_pad = self
-            .program_tee
-            .request_pad_simple("src_%u")
-            .ok_or_else(|| {
-                EngineError::Pipeline("program router rejected an output pad".to_owned())
-            })?;
         let sink_pad = bin
             .static_pad("sink")
             .ok_or_else(|| EngineError::Pipeline("output pipeline has no input pad".to_owned()))?;
-        if let Err(error) = tee_pad.link(&sink_pad) {
-            self.program_tee.release_request_pad(&tee_pad);
+        if let Err(error) = bin.sync_state_with_parent() {
+            let _ = bin.set_state(gst::State::Null);
             let _ = self.pipeline.remove(&bin);
             return Err(EngineError::Pipeline(error.to_string()));
         }
-        if let Err(error) = bin.sync_state_with_parent() {
-            let _ = tee_pad.unlink(&sink_pad);
+        let Some(tee_pad) = self.program_tee.request_pad_simple("src_%u") else {
+            let _ = bin.set_state(gst::State::Null);
+            let _ = self.pipeline.remove(&bin);
+            return Err(EngineError::Pipeline(
+                "program router rejected an output pad".to_owned(),
+            ));
+        };
+        if let Err(error) = tee_pad.link(&sink_pad) {
             self.program_tee.release_request_pad(&tee_pad);
+            let _ = bin.set_state(gst::State::Null);
             let _ = self.pipeline.remove(&bin);
             return Err(EngineError::Pipeline(error.to_string()));
         }
@@ -1319,6 +1353,7 @@ impl InputTransport {
                 channels,
                 payload_type,
                 jitter_buffer_ms,
+                receive_buffer_bytes,
                 interface,
             } => {
                 validate_host(address)?;
@@ -1328,8 +1363,11 @@ impl InputTransport {
                 };
                 let (bind_address, interface_property) =
                     rtp_input_binding(address, interface.as_deref())?;
+                let receive_buffer = receive_buffer_bytes
+                    .map(|value| format!(" buffer-size={value}"))
+                    .unwrap_or_default();
                 format!(
-                    "udpsrc address={} port={port}{interface_property} caps=\"application/x-rtp,media=(string)audio,clock-rate=(int)48000,encoding-name=(string){encoding_name},channels=(int){channels},payload=(int){payload_type}\" ! rtpjitterbuffer name=jitter-{} latency={jitter_buffer_ms} do-lost=true ! rtp{encoding_name}depay {standardize}",
+                    "udpsrc address={} port={port}{interface_property}{receive_buffer} caps=\"application/x-rtp,media=(string)audio,clock-rate=(int)48000,encoding-name=(string){encoding_name},channels=(int){channels},payload=(int){payload_type}\" ! rtpjitterbuffer name=jitter-{} latency={jitter_buffer_ms} do-lost=true ! rtp{encoding_name}depay {standardize}",
                     gst_quote(&bind_address),
                     id.simple()
                 )
@@ -1486,6 +1524,7 @@ impl OutputTransport {
                 encoding,
                 channels,
                 payload_type,
+                packet_time_us,
                 interface,
             } => {
                 validate_host(host)?;
@@ -1494,8 +1533,17 @@ impl OutputTransport {
                     RtpEncoding::L24 => ("L24", "S24BE"),
                 };
                 let interface_property = rtp_output_binding(host, interface.as_deref())?;
+                let packet_time = packet_time_us
+                    .map(|value| {
+                        format!(
+                            " min-ptime={} max-ptime={}",
+                            u64::from(value) * 1000,
+                            u64::from(value) * 1000
+                        )
+                    })
+                    .unwrap_or_default();
                 Ok(format!(
-                    "queue name=output_queue leaky=downstream max-size-buffers=240 max-size-bytes=0 max-size-time=0 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={channels},format={format} ! rtp{encoding_name}pay pt={payload_type} ! udpsink host={} port={port}{interface_property} sync=true async=false",
+                    "queue name=output_queue leaky=downstream max-size-buffers=240 max-size-bytes=0 max-size-time=0 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={channels},format={format} ! rtp{encoding_name}pay pt={payload_type}{packet_time} ! udpsink host={} port={port}{interface_property} sync=true async=false",
                     gst_quote(host)
                 ))
             }
@@ -1545,6 +1593,7 @@ fn validate_input(input: &InputTransport) -> Result<(), EngineError> {
             channels,
             payload_type,
             jitter_buffer_ms,
+            receive_buffer_bytes,
             interface,
             ..
         } => {
@@ -1562,6 +1611,13 @@ fn validate_input(input: &InputTransport) -> Result<(), EngineError> {
                 return Err(EngineError::InvalidRequest(
                     "RTP jitter_buffer_ms must not exceed 2000".to_owned(),
                 ));
+            }
+            if let Some(value) = receive_buffer_bytes {
+                if !(8192..=16_777_216).contains(value) {
+                    return Err(EngineError::InvalidRequest(
+                        "RTP receive_buffer_bytes must be between 8192 and 16777216".to_owned(),
+                    ));
+                }
             }
             validate_interface(interface.as_deref())?;
             Ok(())
@@ -1622,6 +1678,7 @@ fn validate_output(output: &OutputTransport) -> Result<(), EngineError> {
             port,
             channels,
             payload_type,
+            packet_time_us,
             interface,
             ..
         } => {
@@ -1633,6 +1690,13 @@ fn validate_output(output: &OutputTransport) -> Result<(), EngineError> {
                 return Err(EngineError::InvalidRequest(
                     "RTP payload_type must be between 0 and 127".to_owned(),
                 ));
+            }
+            if let Some(value) = packet_time_us {
+                if !(125..=4000).contains(value) || value % 125 != 0 {
+                    return Err(EngineError::InvalidRequest(
+                        "RTP packet_time_us must be 125 to 4000 in increments of 125".to_owned(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -1686,6 +1750,36 @@ fn standard_caps() -> gst::Caps {
         .field("rate", 48_000i32)
         .field("channels", 2i32)
         .build()
+}
+
+fn valid_rtp_audio_packet(packet: &[u8], frame_bytes: usize) -> bool {
+    if packet.len() < 12 || packet[0] >> 6 != 2 {
+        return false;
+    }
+    let mut offset = 12 + usize::from(packet[0] & 0x0f) * 4;
+    if offset > packet.len() {
+        return false;
+    }
+    if packet[0] & 0x10 != 0 {
+        if packet.len() - offset < 4 {
+            return false;
+        }
+        let words = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        offset += 4 + usize::from(words) * 4;
+        if offset > packet.len() {
+            return false;
+        }
+    }
+    let padding = if packet[0] & 0x20 != 0 {
+        usize::from(*packet.last().unwrap())
+    } else {
+        0
+    };
+    let available = packet.len() - offset;
+    padding <= available
+        && (packet[0] & 0x20 == 0 || padding != 0)
+        && available > padding
+        && (available - padding) % frame_bytes == 0
 }
 
 fn count_buffers(bin: &gst::Bin, element: &str, pad: &str, counter: &Arc<AtomicU64>) {
@@ -2303,6 +2397,211 @@ mod tests {
     }
 
     #[test]
+    fn malformed_rtp_audio_is_rejected_without_rejecting_valid_headers() {
+        let mut packet = vec![0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        packet.extend_from_slice(&[0; 72]);
+        assert!(valid_rtp_audio_packet(&packet, 6));
+        packet.push(0);
+        assert!(!valid_rtp_audio_packet(&packet, 6));
+        packet = vec![
+            0xb1, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+        ];
+        packet.extend_from_slice(&[0; 72]);
+        packet.extend_from_slice(&[0, 0, 0, 4]);
+        assert!(valid_rtp_audio_packet(&packet, 6));
+        *packet.last_mut().unwrap() = 0;
+        assert!(!valid_rtp_audio_packet(&packet, 6));
+        assert!(!valid_rtp_audio_packet(&[0x90; 12], 6));
+    }
+
+    #[test]
+    fn rtp_packet_time_rejects_unrepresentable_values() {
+        for value in [0, 126, 4001] {
+            let output: OutputTransport = serde_json::from_value(serde_json::json!({
+                "type": "rtp", "host": "127.0.0.1", "port": 5004,
+                "packet_time_us": value
+            }))
+            .unwrap();
+            assert!(validate_output(&output).is_err());
+        }
+    }
+
+    #[test]
+    fn rtp_receive_buffer_rejects_out_of_range_values() {
+        for value in [8191, 16_777_217] {
+            let input: InputTransport = serde_json::from_value(serde_json::json!({
+                "type": "rtp", "address": "127.0.0.1", "port": 5004,
+                "receive_buffer_bytes": value
+            }))
+            .unwrap();
+            assert!(validate_input(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_rtp_packet_does_not_stop_later_audio() {
+        gst::init().unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let input_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut engine = AudioEngine::new().unwrap();
+        let id = Uuid::new_v4();
+        engine
+            .add_source_with_id(
+                id,
+                "RTP".to_owned(),
+                SourceType::Automation,
+                InputTransport::Rtp {
+                    address: "127.0.0.1".to_owned(),
+                    port: input_port,
+                    encoding: RtpEncoding::L24,
+                    channels: 2,
+                    payload_type: 96,
+                    jitter_buffer_ms: 10,
+                    receive_buffer_bytes: Some(262_144),
+                    interface: None,
+                },
+            )
+            .unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        count_buffers(
+            &engine.sources[&id].bin,
+            &format!("level-{}", id.simple()),
+            "src",
+            &count,
+        );
+        for sequence in 0..400u16 {
+            let payload_size = if sequence == 50 { 1388 } else { 288 };
+            let mut packet = vec![0u8; 12 + payload_size];
+            packet[0] = 0x80;
+            packet[1] = 96;
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet[4..8].copy_from_slice(&(u32::from(sequence) * 48).to_be_bytes());
+            packet[8..12].copy_from_slice(&1u32.to_be_bytes());
+            sender.send_to(&packet, ("127.0.0.1", input_port)).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(200));
+        let received = count.load(Ordering::Relaxed);
+        engine.pipeline.set_state(gst::State::Null).unwrap();
+        assert!(received > 100, "RTP input stopped after {received} buffers");
+    }
+
+    #[test]
+    fn rtp_output_packet_time_controls_packet_size_and_timestamps() {
+        gst::init().unwrap();
+        for packet_time_us in [250u32, 1000] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut engine = AudioEngine::new().unwrap();
+            engine.delay_queue.set_property("min-threshold-time", 0u64);
+            engine
+                .add_output_with_id(
+                    Uuid::new_v4(),
+                    "RTP".to_owned(),
+                    OutputTransport::Rtp {
+                        host: "127.0.0.1".to_owned(),
+                        port: receiver.local_addr().unwrap().port(),
+                        encoding: RtpEncoding::L24,
+                        channels: 2,
+                        payload_type: 96,
+                        packet_time_us: Some(packet_time_us),
+                        interface: None,
+                    },
+                )
+                .unwrap();
+            engine
+                .add_source_with_id(
+                    Uuid::new_v4(),
+                    "tone".to_owned(),
+                    SourceType::Automation,
+                    InputTransport::Test { frequency: 1000 },
+                )
+                .unwrap();
+            let mut packet = [0u8; 2048];
+            let mut previous = None;
+            for _ in 0..20 {
+                let size = receiver.recv(&mut packet).unwrap();
+                assert_eq!(
+                    size,
+                    12 + (packet_time_us as usize * 48_000 / 1_000_000) * 6
+                );
+                let timestamp = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                if let Some(last) = previous {
+                    assert_eq!(
+                        timestamp.wrapping_sub(last),
+                        packet_time_us * 48_000 / 1_000_000
+                    );
+                }
+                previous = Some(timestamp);
+            }
+            engine.pipeline.set_state(gst::State::Null).unwrap();
+        }
+    }
+
+    #[test]
+    fn rtp_branches_can_be_restored_on_a_fresh_engine() {
+        gst::init().unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let input_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for _ in 0..2 {
+            let mut engine = AudioEngine::new().unwrap();
+            engine.delay_queue.set_property("min-threshold-time", 0u64);
+            engine
+                .add_source_with_id(
+                    Uuid::new_v4(),
+                    "idle RTP".to_owned(),
+                    SourceType::Aux,
+                    InputTransport::Rtp {
+                        address: "127.0.0.1".to_owned(),
+                        port: input_port,
+                        encoding: RtpEncoding::L24,
+                        channels: 2,
+                        payload_type: 96,
+                        jitter_buffer_ms: 50,
+                        receive_buffer_bytes: None,
+                        interface: None,
+                    },
+                )
+                .unwrap();
+            engine
+                .add_output_with_id(
+                    Uuid::new_v4(),
+                    "RTP".to_owned(),
+                    OutputTransport::Rtp {
+                        host: "127.0.0.1".to_owned(),
+                        port: receiver.local_addr().unwrap().port(),
+                        encoding: RtpEncoding::L24,
+                        channels: 2,
+                        payload_type: 96,
+                        packet_time_us: Some(1000),
+                        interface: None,
+                    },
+                )
+                .unwrap();
+            engine
+                .add_source_with_id(
+                    Uuid::new_v4(),
+                    "tone".to_owned(),
+                    SourceType::Automation,
+                    InputTransport::Test { frequency: 1000 },
+                )
+                .unwrap();
+            let mut packet = [0u8; 2048];
+            assert!(receiver.recv(&mut packet).is_ok(), "RTP output stalled");
+            engine.pipeline.set_state(gst::State::Null).unwrap();
+        }
+    }
+
+    #[test]
     fn binds_selected_loopback_interface() {
         let (_, address) = audio_interface(Some("lo")).unwrap().unwrap();
         assert_eq!(address, "127.0.0.1");
@@ -2361,6 +2660,7 @@ mod tests {
                 encoding: RtpEncoding::L24,
                 channels: 2,
                 payload_type: 96,
+                packet_time_us: None,
                 interface: None,
             },
             OutputTransport::Srt {
@@ -2414,6 +2714,7 @@ mod tests {
                     encoding: RtpEncoding::L24,
                     channels: 2,
                     payload_type: 96,
+                    packet_time_us: None,
                     interface: None,
                 },
             )
@@ -2547,6 +2848,7 @@ mod tests {
                     encoding: RtpEncoding::L24,
                     channels: 2,
                     payload_type: 96,
+                    packet_time_us: None,
                     interface: None,
                 },
             )
