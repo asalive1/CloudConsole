@@ -11,6 +11,7 @@ use std::{
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 use serde::{Deserialize, Serialize};
 use url::Host;
 use uuid::Uuid;
@@ -200,6 +201,7 @@ pub struct AudioMetrics {
     pub program_peak_dbfs: Option<Vec<f64>>,
     pub pipeline_latency_ms: Option<f64>,
     pub sources: Vec<SourceMetrics>,
+    pub outputs: Vec<OutputSummary>,
     pub last_pipeline_error: Option<String>,
 }
 
@@ -249,6 +251,7 @@ struct ActiveSource {
     bin: gst::Bin,
     route: SourceRoute,
     jitter_buffer: Option<gst::Element>,
+    srt: Option<SrtPipeline>,
 }
 
 // A source fans out to the program mixer and to the sources-only bridge mixer.
@@ -318,6 +321,97 @@ struct ActiveOutput {
     transport: &'static str,
     bin: gst::Bin,
     tee_pad: gst::Pad,
+    srt: Option<SrtPipeline>,
+}
+
+struct SrtPipeline {
+    pipeline: gst::Pipeline,
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl SrtPipeline {
+    fn start(pipeline: gst::Pipeline, id: Uuid) -> Result<Self, EngineError> {
+        let bus = pipeline
+            .bus()
+            .ok_or_else(|| EngineError::Pipeline("SRT pipeline has no bus".to_owned()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_pipeline = pipeline.clone();
+        let worker_stop = Arc::clone(&stop);
+        let worker_failed = Arc::clone(&failed);
+        let shared_base_time = pipeline
+            .start_time()
+            .is_none()
+            .then(|| pipeline.base_time())
+            .flatten();
+        thread::Builder::new()
+            .name(format!("srt-{id}"))
+            .spawn(move || {
+                let mut retry_at = Some(Instant::now());
+                while !worker_stop.load(Ordering::Relaxed) {
+                    if retry_at.is_some_and(|time| Instant::now() >= time) {
+                        if let Err(error) = worker_pipeline.set_state(gst::State::Null) {
+                            worker_failed.store(true, Ordering::Relaxed);
+                            tracing::error!(stream_id = %id, %error, "SRT pipeline could not reset");
+                            break;
+                        }
+                        if worker_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(base_time) = shared_base_time {
+                            worker_pipeline.set_base_time(base_time);
+                        }
+                        match worker_pipeline.set_state(gst::State::Playing) {
+                            Ok(_) => {
+                                worker_failed.store(false, Ordering::Relaxed);
+                                retry_at = None;
+                            }
+                            Err(error) => {
+                                worker_failed.store(true, Ordering::Relaxed);
+                                tracing::error!(stream_id = %id, %error, "SRT pipeline could not start; retrying");
+                                retry_at = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                        }
+                    }
+                    let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
+                        continue;
+                    };
+                    match message.view() {
+                        gst::MessageView::Error(_) | gst::MessageView::Eos(_) if retry_at.is_none() => {
+                            worker_failed.store(true, Ordering::Relaxed);
+                            retry_at = Some(Instant::now() + Duration::from_secs(1));
+                            // Transport errors stay on this bus, never on the mixer bus.
+                            tracing::error!(stream_id = %id, "SRT transport stopped; retrying independently of the mixer");
+                        }
+                        _ => {}
+                    }
+                }
+                if let Err(error) = worker_pipeline.set_state(gst::State::Null) {
+                    tracing::error!(stream_id = %id, %error, "SRT pipeline could not stop");
+                }
+            })
+            .map_err(|error| EngineError::Pipeline(format!("could not start SRT worker: {error}")))?;
+        Ok(Self {
+            pipeline,
+            stop,
+            failed,
+        })
+    }
+
+    fn state(&self) -> &'static str {
+        if self.failed.load(Ordering::Relaxed) {
+            "error"
+        } else {
+            state_name(self.pipeline.current_state())
+        }
+    }
+}
+
+impl Drop for SrtPipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct AudioEngine {
@@ -336,6 +430,20 @@ pub struct AudioEngine {
     sources: HashMap<Uuid, ActiveSource>,
     outputs: HashMap<Uuid, ActiveOutput>,
     metrics: Arc<Mutex<LiveMetrics>>,
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        for source in self.sources.values_mut() {
+            source.srt.take();
+        }
+        for output in self.outputs.values_mut() {
+            output.srt.take();
+        }
+        if let Err(error) = self.pipeline.set_state(gst::State::Null) {
+            tracing::error!(%error, "audio pipeline could not stop");
+        }
+    }
 }
 
 impl AudioEngine {
@@ -618,6 +726,7 @@ impl AudioEngine {
 
         validate_input(&input)?;
         let transport = input.transport_name();
+        let mut srt_pipeline = None;
         let bin = match &input {
             InputTransport::Srt {
                 host,
@@ -638,7 +747,25 @@ impl AudioEngine {
                     passphrase.as_deref(),
                     None,
                 )?;
-                build_srt_input_bin(id, &uri, local_address.as_deref())?
+                let receiver = build_srt_input_bin(id, &uri, local_address.as_deref())?;
+                let (sink, source) = audio_handoff(id, true)?;
+                let remote = gst::Pipeline::new();
+                remote.add_many([receiver.upcast_ref::<gst::Element>(), sink.upcast_ref()])?;
+                receiver.link(&sink)?;
+                let bin = gst::Bin::new();
+                let level = gst::ElementFactory::make("level")
+                    .name(format!("level-{}", id.simple()))
+                    .property("message", true)
+                    .build()?;
+                let queue = gst::ElementFactory::make("queue").build()?;
+                bin.add_many([source.upcast_ref::<gst::Element>(), &level, &queue])?;
+                gst::Element::link_many([source.upcast_ref::<gst::Element>(), &level, &queue])?;
+                let pad = queue.static_pad("src").ok_or_else(|| {
+                    EngineError::Pipeline("SRT input queue has no source pad".to_owned())
+                })?;
+                bin.add_pad(&gst::GhostPad::with_target(&pad)?)?;
+                srt_pipeline = Some(remote);
+                bin
             }
             _ => {
                 let description = input.gst_description(id)?;
@@ -647,9 +774,6 @@ impl AudioEngine {
                 })?
             }
         };
-        if matches!(&input, InputTransport::Srt { .. }) {
-            bin.set_property("async-handling", true);
-        }
         let jitter_buffer = bin.by_name(&format!("jitter-{}", id.simple()));
         if let (
             InputTransport::Rtp {
@@ -698,6 +822,18 @@ impl AudioEngine {
             let _ = self.pipeline.remove(&bin);
             return Err(EngineError::Pipeline(error.to_string()));
         }
+        let srt = match srt_pipeline {
+            Some(pipeline) => match SrtPipeline::start(pipeline, id) {
+                Ok(srt) => Some(srt),
+                Err(error) => {
+                    let _ = bin.set_state(gst::State::Null);
+                    self.teardown_route(&route);
+                    let _ = self.pipeline.remove(&bin);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         self.sources.insert(
             id,
             ActiveSource {
@@ -709,6 +845,7 @@ impl AudioEngine {
                 bin,
                 route,
                 jitter_buffer,
+                srt,
             },
         );
         Ok(self.source_summary(id).expect("source was just inserted"))
@@ -1051,8 +1188,46 @@ impl AudioEngine {
         validate_output(&transport)?;
         let transport_name = transport.transport_name();
         let description = transport.gst_description()?;
-        let bin = gst::parse::bin_from_description(&description, true)
+        let transport_bin = gst::parse::bin_from_description(&description, true)
             .map_err(|error| EngineError::Pipeline(sanitize_pipeline_error(error.to_string())))?;
+        let mut srt_pipeline = None;
+        let bin = if matches!(transport, OutputTransport::Srt { .. }) {
+            let (sink, source) = audio_handoff(id, false)?;
+            let remote = gst::Pipeline::new();
+            remote.add_many([
+                source.upcast_ref::<gst::Element>(),
+                transport_bin.upcast_ref(),
+            ])?;
+            source.link(&transport_bin)?;
+            let clock = self
+                .pipeline
+                .clock()
+                .ok_or_else(|| EngineError::Pipeline("Program pipeline has no clock".to_owned()))?;
+            let base_time = self.pipeline.base_time().ok_or_else(|| {
+                EngineError::Pipeline("Program pipeline has no base time".to_owned())
+            })?;
+            remote.use_clock(Some(&clock));
+            remote.set_start_time(gst::ClockTime::NONE);
+            remote.set_base_time(base_time);
+            let bin = gst::Bin::new();
+            let queue = gst::ElementFactory::make("queue")
+                .name("output_queue")
+                .property_from_str("leaky", "downstream")
+                .property("max-size-buffers", 5u32)
+                .property("max-size-bytes", 0u32)
+                .property("max-size-time", 0u64)
+                .build()?;
+            bin.add_many([&queue, sink.upcast_ref()])?;
+            queue.link(&sink)?;
+            let pad = queue.static_pad("sink").ok_or_else(|| {
+                EngineError::Pipeline("SRT handoff queue has no sink pad".to_owned())
+            })?;
+            bin.add_pad(&gst::GhostPad::with_target(&pad)?)?;
+            srt_pipeline = Some(remote);
+            bin
+        } else {
+            transport_bin
+        };
         let queue = bin
             .by_name("output_queue")
             .ok_or_else(|| EngineError::Pipeline("output pipeline has no queue".to_owned()))?;
@@ -1085,6 +1260,19 @@ impl AudioEngine {
             let _ = self.pipeline.remove(&bin);
             return Err(EngineError::Pipeline(error.to_string()));
         }
+        let srt = match srt_pipeline {
+            Some(pipeline) => match SrtPipeline::start(pipeline, id) {
+                Ok(srt) => Some(srt),
+                Err(error) => {
+                    let _ = tee_pad.unlink(&sink_pad);
+                    self.program_tee.release_request_pad(&tee_pad);
+                    let _ = bin.set_state(gst::State::Null);
+                    let _ = self.pipeline.remove(&bin);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         self.outputs.insert(
             id,
             ActiveOutput {
@@ -1093,6 +1281,7 @@ impl AudioEngine {
                 transport: transport_name,
                 bin,
                 tee_pad,
+                srt,
             },
         );
         Ok(self.output_summary(id).expect("output was just inserted"))
@@ -1140,7 +1329,11 @@ impl AudioEngine {
                     .unwrap_or((None, None));
                 SourceMetrics {
                     id: source.id,
-                    state: state_name(source.bin.current_state()),
+                    state: source
+                        .srt
+                        .as_ref()
+                        .map(SrtPipeline::state)
+                        .unwrap_or_else(|| state_name(source.bin.current_state())),
                     peak_dbfs: live_metrics.source_peaks.get(&source.id).cloned(),
                     jitter_ms,
                     packets_lost,
@@ -1155,6 +1348,7 @@ impl AudioEngine {
             program_peak_dbfs: live_metrics.program_peaks.clone(),
             pipeline_latency_ms: query_pipeline_latency(&self.pipeline),
             sources,
+            outputs: self.outputs(),
             last_pipeline_error: live_metrics.last_pipeline_error.clone(),
         })
     }
@@ -1303,7 +1497,11 @@ impl AudioEngine {
             name: source.name.clone(),
             source_type: source.source_type,
             transport: source.transport,
-            state: state_name(source.bin.current_state()),
+            state: source
+                .srt
+                .as_ref()
+                .map(SrtPipeline::state)
+                .unwrap_or_else(|| state_name(source.bin.current_state())),
         })
     }
 
@@ -1312,7 +1510,11 @@ impl AudioEngine {
             id: output.id,
             name: output.name.clone(),
             transport: output.transport,
-            state: state_name(output.bin.current_state()),
+            state: output
+                .srt
+                .as_ref()
+                .map(SrtPipeline::state)
+                .unwrap_or_else(|| state_name(output.bin.current_state())),
         })
     }
 }
@@ -1422,6 +1624,8 @@ fn build_srt_input_bin(
         .name(format!("srt-source-{}", id.simple()))
         .property("uri", uri)
         .property("wait-for-connection", false)
+        .property("auto-reconnect", false)
+        .property("poll-timeout", 100i32)
         .build()?;
     if let Some(address) = local_address {
         source.set_property("localaddress", address);
@@ -1572,12 +1776,69 @@ impl OutputTransport {
                     .map(|address| format!(" localaddress={}", gst_quote(&address)))
                     .unwrap_or_default();
                 Ok(format!(
-                    "queue name=output_queue leaky=downstream max-size-buffers=5 max-size-bytes=0 max-size-time=0 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! voaacenc bitrate={bitrate} ! aacparse ! mpegtsmux ! srtsink uri={}{local_property} sync=true async=false",
+                    "queue name=output_queue leaky=downstream max-size-buffers=5 max-size-bytes=0 max-size-time=0 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! voaacenc bitrate={bitrate} ! aacparse ! mpegtsmux ! srtsink uri={}{local_property} auto-reconnect=false poll-timeout=100 sync=true async=false",
                     gst_quote(&uri)
                 ))
             }
         }
     }
+}
+
+fn audio_handoff(
+    id: Uuid,
+    retimestamp: bool,
+) -> Result<(gst_app::AppSink, gst_app::AppSrc), EngineError> {
+    let source = gst::ElementFactory::make("appsrc")
+        .property("caps", standard_caps())
+        .property("is-live", true)
+        .property("format", gst::Format::Time)
+        .property("do-timestamp", retimestamp)
+        .property("block", false)
+        .property("max-buffers", 5u64)
+        .property("max-bytes", 0u64)
+        .property_from_str("leaky-type", "downstream")
+        .build()?
+        .downcast::<gst_app::AppSrc>()
+        .map_err(|_| EngineError::Pipeline("audio handoff source has the wrong type".to_owned()))?;
+    let sink = gst::ElementFactory::make("appsink")
+        .property("caps", standard_caps())
+        .property("sync", retimestamp)
+        .property("async", false)
+        .property("max-buffers", 5u32)
+        .property("drop", true)
+        .property("wait-on-eos", false)
+        .build()?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| EngineError::Pipeline("audio handoff sink has the wrong type".to_owned()))?;
+    let target = source.clone();
+    let reported = AtomicBool::new(false);
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let Some(buffer) = sample.buffer() else {
+                    tracing::error!(stream_id = %id, "SRT audio handoff received a sample without a buffer");
+                    return Err(gst::FlowError::Error);
+                };
+                let mut buffer = buffer.to_owned();
+                if retimestamp {
+                    let buffer = buffer.make_mut();
+                    buffer.set_pts(gst::ClockTime::NONE);
+                    buffer.set_dts(gst::ClockTime::NONE);
+                }
+                if let Err(error) = target.push_buffer(buffer) {
+                    if !reported.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(stream_id = %id, %error, "SRT audio handoff is unavailable; dropping audio");
+                    }
+                } else {
+                    reported.store(false, Ordering::Relaxed);
+                }
+                // Never propagate a transport's flow error back into the sending pipeline.
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    Ok((sink, source))
 }
 
 fn validate_input(input: &InputTransport) -> Result<(), EngineError> {
@@ -2349,6 +2610,323 @@ fn default_aac_bitrate() -> u32 {
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    fn unused_udp_port() -> u16 {
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn srt_output(port: u16, mode: SrtMode) -> OutputTransport {
+        OutputTransport::Srt {
+            host: "127.0.0.1".to_owned(),
+            port,
+            mode,
+            latency_ms: 120,
+            stream_id: None,
+            passphrase: None,
+            interface: None,
+            pbkeylen: None,
+            bitrate: 128_000,
+        }
+    }
+
+    fn bus_counters(engine: &AudioEngine) -> Vec<Arc<AtomicU64>> {
+        ["local_null_sink", "bridge_null_sink", "cue_null_sink"]
+            .iter()
+            .map(|name| {
+                let count = Arc::new(AtomicU64::new(0));
+                count_buffers(engine.pipeline.upcast_ref(), name, "sink", &count);
+                count
+            })
+            .collect()
+    }
+
+    fn assert_buses_progress(counters: &[Arc<AtomicU64>]) {
+        let before = counters
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect::<Vec<_>>();
+        thread::sleep(Duration::from_millis(700));
+        for (index, (count, before)) in counters.iter().zip(before).enumerate() {
+            assert!(
+                count.load(Ordering::Relaxed) - before >= 5,
+                "audio bus {index} stalled: {before} -> {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_srt_peers_do_not_block_configuration_or_audio() {
+        gst::init().unwrap();
+        let mut engine = AudioEngine::new().unwrap();
+        engine.delay_queue.set_property("min-threshold-time", 0u64);
+        let tone = Uuid::new_v4();
+        engine
+            .add_source_with_id(
+                tone,
+                "tone".to_owned(),
+                SourceType::Automation,
+                InputTransport::Test { frequency: 1000 },
+            )
+            .unwrap();
+        engine.set_source_mix(tone, 1.0, false, true).unwrap();
+        let counters = bus_counters(&engine);
+        assert_buses_progress(&counters);
+        let input = Uuid::new_v4();
+        let output = Uuid::new_v4();
+        let start = Instant::now();
+        engine
+            .add_output_with_id(
+                output,
+                "unavailable SRT".to_owned(),
+                srt_output(unused_udp_port(), SrtMode::Caller),
+            )
+            .unwrap();
+        engine
+            .add_source_with_id(
+                input,
+                "unavailable SRT".to_owned(),
+                SourceType::Aux,
+                InputTransport::Srt {
+                    host: "127.0.0.1".to_owned(),
+                    port: unused_udp_port(),
+                    mode: SrtMode::Caller,
+                    latency_ms: 120,
+                    stream_id: None,
+                    passphrase: None,
+                    interface: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "SRT setup waited for a peer"
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while engine.output_summary(output).unwrap().state != "error" && Instant::now() < deadline {
+            assert_buses_progress(&counters);
+        }
+        assert_eq!(engine.output_summary(output).unwrap().state, "error");
+        assert_buses_progress(&counters);
+        assert!(engine.metrics().unwrap().last_pipeline_error.is_none());
+        let start = Instant::now();
+        engine.remove_output(output).unwrap();
+        engine.remove_source(input).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "SRT removal blocked the engine"
+        );
+        let listener_port = unused_udp_port();
+        for _ in 0..2 {
+            let start = Instant::now();
+            engine
+                .add_output_with_id(
+                    output,
+                    "waiting SRT listener".to_owned(),
+                    srt_output(listener_port, SrtMode::Listener),
+                )
+                .unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "SRT listener setup waited for a peer"
+            );
+            assert_buses_progress(&counters);
+            let start = Instant::now();
+            engine.remove_output(output).unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "SRT listener removal waited for a peer"
+            );
+        }
+        assert_buses_progress(&counters);
+        engine.pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    fn srt_receiver(port: u16, audible: &Arc<AtomicU64>) -> gst::Pipeline {
+        let receiver = gst::parse::launch(&format!(
+            "srtsrc uri=\"srt://127.0.0.1:{port}?mode=listener\" poll-timeout=100 ! tsdemux ! decodebin ! audioconvert ! audio/x-raw,format=F32LE ! identity name=decoded ! fakesink sync=false async=false"
+        )).unwrap().downcast::<gst::Pipeline>().unwrap();
+        let count = Arc::clone(audible);
+        receiver
+            .by_name("decoded")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    let data = buffer.map_readable().unwrap();
+                    if data
+                        .as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|sample| f32::from_le_bytes(*sample).abs() > 0.01)
+                    {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        receiver
+    }
+
+    #[test]
+    fn srt_output_preserves_audio_and_receiver_disconnect_is_isolated() {
+        gst::init().unwrap();
+        let port = unused_udp_port();
+        let audible = Arc::new(AtomicU64::new(0));
+        let receiver = srt_receiver(port, &audible);
+        receiver.set_state(gst::State::Playing).unwrap();
+        let mut engine = AudioEngine::new().unwrap();
+        engine.delay_queue.set_property("min-threshold-time", 0u64);
+        let tone = Uuid::new_v4();
+        engine
+            .add_source_with_id(
+                tone,
+                "tone".to_owned(),
+                SourceType::Automation,
+                InputTransport::Test { frequency: 1000 },
+            )
+            .unwrap();
+        engine.set_source_mix(tone, 1.0, false, true).unwrap();
+        let counters = bus_counters(&engine);
+        let output = Uuid::new_v4();
+        engine
+            .add_output_with_id(output, "SRT".to_owned(), srt_output(port, SrtMode::Caller))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while audible.load(Ordering::Relaxed) < 40 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            audible.load(Ordering::Relaxed) >= 40,
+            "SRT output did not deliver audio"
+        );
+        receiver.set_state(gst::State::Null).unwrap();
+        assert_buses_progress(&counters);
+        assert_buses_progress(&counters);
+        let before = audible.load(Ordering::Relaxed);
+        let receiver = srt_receiver(port, &audible);
+        receiver.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while audible.load(Ordering::Relaxed) - before < 40 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            audible.load(Ordering::Relaxed) - before >= 40,
+            "SRT output did not reconnect"
+        );
+        assert_buses_progress(&counters);
+        receiver.set_state(gst::State::Null).unwrap();
+        assert!(engine.metrics().unwrap().last_pipeline_error.is_none());
+        engine.remove_output(output).unwrap();
+        engine.pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn srt_input_delivers_audio_without_stalling_other_buses() {
+        gst::init().unwrap();
+        let port = unused_udp_port();
+        let mut engine = AudioEngine::new().unwrap();
+        engine.delay_queue.set_property("min-threshold-time", 0u64);
+        let tone = Uuid::new_v4();
+        engine
+            .add_source_with_id(
+                tone,
+                "tone".to_owned(),
+                SourceType::Automation,
+                InputTransport::Test { frequency: 1000 },
+            )
+            .unwrap();
+        let input = Uuid::new_v4();
+        engine
+            .add_source_with_id(
+                input,
+                "SRT".to_owned(),
+                SourceType::Aux,
+                InputTransport::Srt {
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                    mode: SrtMode::Listener,
+                    latency_ms: 120,
+                    stream_id: None,
+                    passphrase: None,
+                    interface: None,
+                },
+            )
+            .unwrap();
+        let counters = bus_counters(&engine);
+        let decoded = Arc::new(AtomicU64::new(0));
+        count_buffers(
+            &engine.sources[&input].bin,
+            &format!("level-{}", input.simple()),
+            "src",
+            &decoded,
+        );
+        assert_buses_progress(&counters);
+        let sender = gst::parse::launch(&format!(
+            "audiotestsrc is-live=true freq=440 ! {}",
+            srt_output(port, SrtMode::Caller).gst_description().unwrap()
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        sender.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while decoded.load(Ordering::Relaxed) < 40 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            decoded.load(Ordering::Relaxed) >= 40,
+            "SRT input did not deliver audio"
+        );
+        sender.set_state(gst::State::Null).unwrap();
+        assert_buses_progress(&counters);
+        let before = decoded.load(Ordering::Relaxed);
+        sender.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while decoded.load(Ordering::Relaxed) - before < 40 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            decoded.load(Ordering::Relaxed) - before >= 40,
+            "SRT input did not reconnect"
+        );
+        sender.set_state(gst::State::Null).unwrap();
+        let start = Instant::now();
+        engine.recover_source(input).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "SRT reconfiguration blocked the engine"
+        );
+        let restored = Arc::new(AtomicU64::new(0));
+        count_buffers(
+            &engine.sources[&input].bin,
+            &format!("level-{}", input.simple()),
+            "src",
+            &restored,
+        );
+        assert_buses_progress(&counters);
+        sender.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while restored.load(Ordering::Relaxed) < 40 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            restored.load(Ordering::Relaxed) >= 40,
+            "SRT input did not resume after same-port reconfiguration"
+        );
+        sender.set_state(gst::State::Null).unwrap();
+        assert_buses_progress(&counters);
+        assert!(engine.metrics().unwrap().last_pipeline_error.is_none());
+        engine.remove_source(input).unwrap();
+        assert_buses_progress(&counters);
+        engine.pipeline.set_state(gst::State::Null).unwrap();
+    }
 
     #[test]
     fn live_delay_status_ignores_transient_queue_levels() {

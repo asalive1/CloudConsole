@@ -34,6 +34,9 @@ type FieldSpec = {
   options?: string[];
   placeholder?: string;
   help?: string;
+  step?: number;
+  min?: number;
+  max?: number;
   source?: "nic" | "alsa";
 };
 type SystemDevices = {
@@ -105,7 +108,7 @@ function fieldsFor(direction: "input" | "output", type: string): FieldSpec[] {
       { key: "encoding", label: "Encoding", kind: "select", options: ["l24", "l16"] },
       { key: "channels", label: "Channels", kind: "select", options: CHANNELS },
       { key: "payload_type", label: "Payload type", kind: "number", placeholder: "96" },
-      { key: "packet_time_us", label: "Packet time (microseconds)", kind: "number", placeholder: "Automatic", help: "125 to 4000, in steps of 125. Match the receiver; 250 or 1000 are common AoIP settings." },
+      { key: "packet_time_us", label: "Packet time (microseconds)", kind: "number", step: 125, min: 125, max: 4000, placeholder: "Automatic", help: "125 to 4000, in steps of 125. Match the receiver; 250 or 1000 are common AoIP settings." },
     ];
   }
   if (type === "test") {
@@ -347,7 +350,7 @@ function Endpoints({
     }
   }
 
-  const stateOf = (id: string) => metrics.data?.sources.find((source) => source.id === id)?.state;
+  const stateOf = (id: string) => (kind === "inputs" ? metrics.data?.sources : metrics.data?.outputs)?.find((endpoint) => endpoint.id === id)?.state;
   const canAdd = !(single && items.length >= 1);
 
   return (
@@ -363,7 +366,7 @@ function Endpoints({
             <strong>{item.name}</strong>{" "}
             <span className="chip">{String(item.config.type ?? item.type ?? "").toUpperCase()}</span>{" "}
             {!item.enabled && <span className="chip">disabled</span>}
-            {kind === "inputs" && stateOf(item.id) && <span className="chip chip-live">{stateOf(item.id)}</span>}
+            {stateOf(item.id) && <span className={`chip ${stateOf(item.id) === "error" ? "error" : "chip-live"}`}>{stateOf(item.id)}</span>}
             <br />
             <span className="small muted">{summary(item.config)}</span>
           </span>
@@ -443,6 +446,9 @@ function Endpoints({
                 ) : (
                   <input
                     type={spec.kind === "number" ? "number" : spec.kind}
+                    step={spec.step}
+                    min={spec.min}
+                    max={spec.max}
                     value={String(values[spec.key] ?? "")}
                     placeholder={spec.placeholder}
                     autoComplete="off"

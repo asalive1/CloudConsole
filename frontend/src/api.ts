@@ -58,6 +58,7 @@ export type AudioMetrics = {
   program_peak_dbfs: number[] | null;
   pipeline_latency_ms: number | null;
   sources: SourceMetrics[];
+  outputs?: Array<{ id: string; state: string }>;
   last_pipeline_error: string | null;
 };
 
