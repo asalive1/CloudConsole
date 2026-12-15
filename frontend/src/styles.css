@@ -80,6 +80,7 @@ input[type="range"] { width: 100%; }
 
 .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
 .chip-live, .chip-live.chip { color: #fff; background: var(--green); border-color: var(--green); }
+.chip-on-air { color: #fff; background: var(--red); border-color: var(--red); }
 .chip-dumped { background: var(--red); color: #fff; border-color: var(--red); }
 .chip-rebuilding, .chip-ending_delay { background: var(--amber); color: #111; border-color: var(--amber); }
 

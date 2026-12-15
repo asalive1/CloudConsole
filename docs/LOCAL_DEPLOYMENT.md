@@ -323,6 +323,9 @@ tokens and makes previously recoverable invitation URLs unavailable for copying.
 Guest monitoring supports Program (including local microphone sidetone),
 mix-minus, and Cue. Individual input monitoring is unavailable for guests.
 Changes reach connected guests within a few seconds.
+The guest's CONNECTED indicator shows the audio connection. ON AIR illuminates
+when the guest is connected and their microphone is routed to Program; it turns
+off when the host turns the channel off or the microphone is muted.
 The console's Refresh button reloads only the console frame, not its parent
 page. It asks for confirmation when audio is active because reloading
 temporarily disconnects the microphone and monitor audio. Audio stream

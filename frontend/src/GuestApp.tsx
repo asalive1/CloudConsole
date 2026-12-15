@@ -3,6 +3,7 @@ import { apiRequest, errorMessage, readStored, type Participant } from "./api";
 import { deviceLabel, useAudioDevices } from "./useAudioDevices";
 import { useLiveAudio } from "./useLiveAudio";
 import { guestMonitor } from "./guestMonitor";
+import { guestOnAir } from "./liveMix";
 
 const ENDED = ["rejected", "expired", "timed_out"];
 
@@ -183,12 +184,16 @@ function GuestStudio({ participant, onLeave }: { participant: Participant; onLea
     micMuted,
     sidetone: selectedMonitor.sidetone,
   });
+  const onAir = guestOnAir(live.channel, micMuted, live.connected);
 
   return (
     <section className="card">
       <div className="row">
         <h2>{live.connected ? "You are connected" : live.status}</h2>
-        <span className={`chip ${live.connected ? "chip-live" : ""}`}>{live.connected ? "Live" : "…"}</span>
+        <div className="row-actions">
+          <span className={`chip ${onAir ? "chip-on-air" : ""}`} role="status" aria-label={`On air: ${onAir ? "on" : "off"}`}>ON AIR</span>
+          <span className={`chip ${live.connected ? "chip-live" : ""}`}>{live.connected ? "CONNECTED" : "…"}</span>
+        </div>
       </div>
       <div className="grid2">
         <button type="button" className={`btn ${micMuted ? "btn-on" : ""}`} aria-pressed={micMuted} onClick={() => setMicMuted(!micMuted)}>
